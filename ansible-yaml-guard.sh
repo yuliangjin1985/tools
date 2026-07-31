@@ -82,7 +82,19 @@ class DuplicateKey(yaml.MarkedYAMLError):
     pass
 
 
-class Loader(yaml.SafeLoader):
+# Ansible uses LibYAML (CSafeLoader) when available. Its wording differs from
+# the pure-python parser for identical defects -- e.g. "did not find expected
+# key" (C) vs "expected <block end>" (python). Match ansible so the message you
+# see here is the message ansible gives you.
+try:
+    _BASE = yaml.CSafeLoader
+    BACKEND = "libyaml (C) - same parser ansible uses"
+except AttributeError:
+    _BASE = yaml.SafeLoader
+    BACKEND = "pure-python - ansible may word errors differently"
+
+
+class Loader(_BASE):
     pass
 
 
@@ -109,7 +121,7 @@ Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dupes
 Loader.add_multi_constructor("!", lambda l, suffix, node: None)
 
 
-class LooseLoader(yaml.SafeLoader):
+class LooseLoader(_BASE):
     pass
 
 
@@ -171,10 +183,48 @@ def context_block(lines, lineno, col, radius=2):
 
 
 def describe(exc):
-    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    pmark = getattr(exc, "problem_mark", None)
+    cmark = getattr(exc, "context_mark", None)
     problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
     ctx = getattr(exc, "context", None)
-    return mark, f"{problem}" + (f" ({ctx})" if ctx else "")
+    mark = pmark or cmark
+    origin = cmark if (cmark and pmark and
+                       (cmark.line, cmark.column) != (pmark.line, pmark.column)) else None
+    return mark, origin, f"{problem}" + (f" ({ctx})" if ctx else "")
+
+
+HINTS = (
+    ("found unexpected end of stream",
+     "a quoted string was opened and never closed - add the missing \" or '"),
+    ("expected <block end>",
+     "usually an unclosed quote on an EARLIER line swallowing this one, "
+     "or an over-indented key"),
+    ("did not find expected key",
+     "TWO possible causes: (a) an unclosed quote on an EARLIER line swallowed "
+     "everything down to here, or (b) this key's indentation does not line up "
+     "with its siblings. Check the 'STARTED here' line above first."),
+    ("did not find expected '-' indicator",
+     "a key is at the wrong indent level inside a list item"),
+    ("mapping values are not allowed here",
+     "unquoted ': ' inside a value, or a key indented one space too far"),
+    ("cannot start any token",
+     "a TAB is being used for indentation"),
+    ("while parsing a flow mapping",
+     "a bare {{ jinja }} value - wrap the whole value in quotes"),
+    ("found duplicate key",
+     "the same key appears twice in one mapping; delete the wrong one"),
+)
+
+
+def hint_for(detail, origin=None, mark=None):
+    extra = ""
+    if origin and mark and origin.line != mark.line:
+        extra = (f" >> The construct starting at line {origin.line+1} is the "
+                 f"prime suspect, NOT line {mark.line+1}.")
+    for needle, text in HINTS:
+        if needle in detail:
+            return text + extra
+    return extra.strip() or None
 
 
 def repair(text, rel, notes):
@@ -282,16 +332,16 @@ def main():
         try:
             list(yaml.load_all(candidate, Loader=LooseLoader))
         except yaml.YAMLError as exc:
-            mark, detail = describe(exc)
-            broken.append((rel, detail, mark, candidate.split("\n")))
+            mark, origin, detail = describe(exc)
+            broken.append((rel, detail, mark, origin, candidate.split("\n")))
             continue
 
         # duplicate keys: separate severity
         try:
             list(yaml.load_all(candidate, Loader=Loader))
         except DuplicateKey as exc:
-            mark, detail = describe(exc)
-            warned.append((rel, detail, mark, candidate.split("\n")))
+            mark, origin, detail = describe(exc)
+            warned.append((rel, detail, mark, origin, candidate.split("\n")))
         except yaml.YAMLError:
             pass
 
@@ -308,22 +358,29 @@ def main():
         for g in galaxy_problems:
             print(paint("  WARN  ", "yel", colour) + g)
 
-    for rel, detail, mark, lines in warned:
-        print()
-        loc = f"{rel}:{mark.line+1}:{mark.column+1}" if mark else rel
-        print(paint("  WARN  ", "yel", colour) + f"{loc}: {detail}")
-        if mark and lines:
-            print("\n".join(context_block(lines, mark.line + 1, mark.column)))
+    def report(bucket, label, tone):
+        for rel, detail, mark, origin, lines in bucket:
+            print()
+            loc = f"{rel}:{mark.line+1}:{mark.column+1}" if mark else rel
+            print(paint(label, tone, colour) + f"{loc}: {detail}")
+            if mark and lines:
+                print("\n".join(context_block(lines, mark.line + 1, mark.column)))
+            if origin and lines:
+                print(paint("        ...the construct that failed STARTED here:",
+                            "yel", colour))
+                print(f"        {rel}:{origin.line+1}:{origin.column+1}")
+                print("\n".join(context_block(lines, origin.line + 1, origin.column,
+                                              radius=1)))
+            tip = hint_for(detail, origin, mark)
+            if tip:
+                print(paint("        HINT: ", "yel", colour) + tip)
 
-    for rel, detail, mark, lines in broken:
-        print()
-        loc = f"{rel}:{mark.line+1}:{mark.column+1}" if mark else rel
-        print(paint(" BROKEN ", "red", colour) + f"{loc}: {detail}")
-        if mark and lines:
-            print("\n".join(context_block(lines, mark.line + 1, mark.column)))
+    report(warned, "  WARN  ", "yel")
+    report(broken, " BROKEN ", "red")
 
     print()
     print("-" * 68)
+    print(f"parser: {BACKEND}")
     summary = (f"scanned {total} yaml file(s)  |  "
                f"{len(fixed)} {'repaired' if args.fix else 'repairable'}  |  "
                f"{len(warned)} warning(s)  |  {len(broken)} broken")
